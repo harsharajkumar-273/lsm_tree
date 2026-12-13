@@ -208,3 +208,77 @@ We measured the point lookup performance of 5,000 queries in two scenarios:
 - **Interception Rate**: ~97% of non-existent queries are caught in memory without touching disk.
 
 **Key Takeaway**: Without a Bloom filter, 100% of non-existent queries would hit the disk block search path, resulting in a latency of ~75.0 μs. With the 64-byte Block Bloom filter, misses are resolved in memory instead, dropping average miss latency to 0.76 μs — an order of magnitude below the 5.23 μs a hit costs, since a miss never touches the disk at all.
+
+---
+
+## 3. End-to-end engine with fsync on (`bench_engine`)
+
+Produced by [`bench_engine`](bench_engine.cpp). Section 1 isolates the WAL append
+with a memtable big enough that nothing flushes; this section runs the whole
+`LSMEngine` in `Durability::Durable` (every acknowledged `put()` is `fdatasync`ed),
+with a 1 MiB memtable so the run includes real flushes (fsynced SSTable + directory
+fsync) and an L0 -> L1 compaction, then reads, scans and reopen on that tree.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/bench_engine --cpus 0-3 --dir /var/tmp/lsm_bench_engine 2>&1 | grep -v '^\[Compaction\]'
+```
+
+"Fixed hardware" is enforced as far as software can: the harness pins itself to the
+given CPUs, prints the CPU, kernel, device/filesystem and the measured `fdatasync`
+floor, and **refuses to run on tmpfs/ramfs** (where fsync is a no-op). Only compare
+two result files whose Environment lines and fdatasync floor match. Reads in the
+`get`/`scan` rows are verified for correctness (the run aborts on a wrong answer),
+and the reopen row checks that data survives.
+
+**This machine is not the one used for section 1** (fdatasync floor ~85 us here vs
+~245 us there, 2.10 GHz vs 2.80 GHz, different kernel build), so do not subtract the
+two sections' numbers. In particular the `io_uring` drain that took ~1 s for 10k
+records in section 1 is absent here: async fill and "async + sync()" are
+indistinguishable on this disk. That is a property of the volume, not of the engine.
+
+Observations (single machine, one dataset size, 5 runs):
+
+- Durable fill: **~6.4k ops/s with 1 writer, ~10.5k ops/s with 8**, vs 10.7k / 18.2k
+  for Async + a final `sync()`. Making every ack durable costs roughly 40% here.
+- Group commit scales from 1 to 8 writers by 1.6x, at the price of p50 latency
+  117 us -> 691 us and p99.9 2.3 ms -> 9.3 ms.
+- Reads and scans are not affected by the durability mode (they never touch the WAL);
+  they are reported to catch regressions in the flushed/compacted tree.
+
+#### Environment
+- CPU: model name	: Intel(R) Xeon(R) Processor @ 2.10GHz (4 hardware threads, 4 usable, pinned to 0-3)
+- RAM: MemTotal:       16473228 kB
+- Kernel: Linux 6.18.44-fc-v1607
+- Storage under /var/tmp/lsm_bench_engine: /dev/vda (ext4), rotational=1
+- Build: compiler 13.3.0
+- fdatasync floor (512 B append + fdatasync, median of 300): 84.688 us
+- Per config: 20000 puts of 256 B values (16 B keys), memtable limit 1024 KiB, 5 fresh-directory runs, median (min-max)
+
+#### 1 writer thread(s)
+
+| metric | result |
+|---|---:|
+| **durable fill** (ack=durable): ops/s | **6405** (6145–6860) |
+| durable fill: put latency p50 / p99 / p99.9 (us), median of runs | 117 / 558 / 2291 |
+| SSTables on disk after fill (flushes + compaction) | 16 (16–16) |
+| async fill + one sync(): ops/s counting the barrier | 10710 (10276–11855) |
+| async fill: ack-only ops/s (not durable yet) | 10716 (10281–11864) |
+| point read, key present: ops/s | 241393 (173187–274411) |
+| point read, key absent: ops/s | 851016 (674278–910570) |
+| range scan of 100 keys: scans/s | 13340 (9947–14914) |
+| reopen after clean shutdown: ms | 0.4 (0.4–0.5) |
+
+#### 8 writer thread(s)
+
+| metric | result |
+|---|---:|
+| **durable fill** (ack=durable): ops/s | **10452** (9611–10644) |
+| durable fill: put latency p50 / p99 / p99.9 (us), median of runs | 691 / 2291 / 9342 |
+| SSTables on disk after fill (flushes + compaction) | 16 (16–16) |
+| async fill + one sync(): ops/s counting the barrier | 18181 (16344–19317) |
+| async fill: ack-only ops/s (not durable yet) | 18191 (16352–19330) |
+| point read, key present: ops/s | 259118 (228903–279621) |
+| point read, key absent: ops/s | 857584 (723174–884473) |
+| range scan of 100 keys: scans/s | 14411 (13426–14576) |
+| reopen after clean shutdown: ms | 0.4 (0.4–0.6) |
