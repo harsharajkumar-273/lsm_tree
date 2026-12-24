@@ -85,6 +85,9 @@ if(NOT APPLE)
     add_executable(bench_durability benchmarks/bench_durability.cpp)
     target_link_libraries(bench_durability PRIVATE lsm_core)
 
+    add_executable(bench_engine benchmarks/bench_engine.cpp)
+    target_link_libraries(bench_engine PRIVATE lsm_core)
+
     add_executable(bench_block_bottleneck benchmarks/bench_block_bottleneck.cpp)
     target_link_libraries(bench_block_bottleneck PRIVATE lsm_core)
 
