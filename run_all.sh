@@ -23,6 +23,7 @@ echo "Running Benchmarks..."
 "$BUILD_DIR/bench_write"
 "$BUILD_DIR/bench_read"
 "$BUILD_DIR/bench_durability" --quick
+"$BUILD_DIR/bench_engine" --quick 2>&1 | grep -v "^\[Compaction\]"
 
 echo "==========================================="
 echo "  All tests and benchmarks completed!      "
