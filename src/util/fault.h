@@ -39,15 +39,13 @@ inline bool shouldFail(const char* point) {
 }
 
 // Like hit(), but only a Crash action fires. Used where production code has no
-// failure to report - e.g. after the commit point of a compaction, where real
-// errors are logged rather than thrown - so a Throw there would model something
-// that cannot happen and only produce false alarms.
+// failure to report (e.g. after a compaction's commit point), so a Throw would
+// model something that cannot happen.
 inline void crashPoint(const char* point);
 
-// Suspends all armed faults (and their hit counting) for the lifetime of the
-// object. Tests use it while a second engine - e.g. one recovering from a copied
-// directory - runs in the same process, so the fault meant for the engine under
-// test is not consumed by the recovery engine instead.
+// Suspends all armed faults (and hit counting) for the object's lifetime, so a
+// second engine in the same process, e.g. one recovering from a copied
+// directory, does not consume the fault meant for the engine under test.
 class Pause {
 public:
     Pause() : was_(g_armed.exchange(false)) {}

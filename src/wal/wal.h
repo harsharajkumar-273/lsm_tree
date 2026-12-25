@@ -10,18 +10,14 @@
 // WAL (Write-Ahead Log) using Linux io_uring for Asynchronous Zero-Copy Logging.
 class WAL {
 public:
-    // Largest log recover() will read into memory.
-    //
-    // Recovery buffers the whole file, so this bounds the allocation. 1 GiB is
-    // far above any log a healthy engine produces — flushMemtable() clears the
-    // WAL after every flush — while staying small enough to allocate on a
-    // modest machine. Exceeding it throws rather than risking the OOM killer.
+    // Largest log recover() will read into memory. Recovery buffers the whole file,
+    // and a healthy log stays small because it is cleared after each flush. Exceeding
+    // this throws rather than risking the OOM killer.
     static constexpr uint64_t MAX_RECOVERY_BYTES = 1ULL << 30;   // 1 GiB
 
-    // A request submitted from a thread that exits while it is in flight can be
-    // completed with -ECANCELED by the kernel, although nothing is wrong with the
-    // write. Retried this many times in total before it is reported as a permanent
-    // failure, so a persistently cancelling environment cannot loop forever.
+    // A request submitted from a thread that exits while in flight can be completed
+    // with -ECANCELED although the write is fine. It is retried this many times in
+    // total before being reported as a permanent failure.
     static constexpr int kMaxWriteAttempts = 6;
 
     struct Entry {
@@ -102,14 +98,10 @@ private:
     bool ring_ready_ = false;
     mutable std::mutex mu_;
 
-    // Tagged on each SQE so the completion can be checked against what was
-    // asked for. The buffer pointer alone was not enough to recognise a short
-    // write, since the expected length was not recorded anywhere.
-    //
-    // offset and attempts exist so a request that completes with -ECANCELED can
-    // be resubmitted exactly as first issued: same buffer, same length, same file
-    // position. The buffer stays owned by this record until a completion that
-    // is final (success or permanent failure) is observed.
+    // Tagged on each SQE so a completion can be checked against what was asked for.
+    // offset and attempts let a request that completes with -ECANCELED be resubmitted
+    // exactly as first issued. The buffer stays owned by this record until a final
+    // completion (success or permanent failure) is observed.
     struct PendingWrite {
         void*    buf;
         size_t   bytes;
@@ -132,20 +124,10 @@ private:
 
     // Byte position the next record is written to.
     //
-    // Writes previously used offset -1, letting the kernel resolve the position
-    // to end-of-file under O_APPEND. That is atomic per write — appends cannot
-    // interleave — but it ties record order to *completion* order, and
-    // writeEntry() releases mu_ after submitting rather than after completing.
-    // Several appends are therefore in flight at once, and io_uring guarantees
-    // no ordering between them. Measured on this codebase: 1,046 of 30,000
-    // records landed out of submission order, the first at index 11.
-    //
-    // For a write-ahead log that is a correctness problem, not a cosmetic one:
-    // replaying put(k, v1) after put(k, v2) leaves the wrong value, so recovery
-    // can produce a state the engine was never in.
-    //
-    // Assigning the offset here, under mu_, fixes each record's position at
-    // submission time. Completion order stops mattering.
+    // Each record's offset is assigned under mu_ at submission time rather than using
+    // O_APPEND, because io_uring does not order concurrent writes and completion-order
+    // placement put records out of order on disk - replay would then restore the
+    // wrong value for a key.
     uint64_t write_offset_ = 0;
 
     void recordFailure(const std::string& detail);

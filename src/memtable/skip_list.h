@@ -11,16 +11,9 @@
 // Immutable value cell.
 //
 // An update publishes a new cell and swaps a pointer rather than assigning over
-// the old cell. Assigning a std::optional<std::string> releases the old heap
-// buffer and allocates a new one, and readers hold no lock while touching that
-// field — so a reader could be walking a buffer the writer had already freed.
-// A published cell is never written again, so a reader that has loaded the
-// pointer keeps a stable view of it.
-//
-// Superseded cells stay resident until the Arena is released. Their destructors
-// do run: Node::create registers each one, the same way it registers nodes. A
-// Memtable is flushed and discarded whole, so the cells go with it — which is
-// what lets readers proceed without hazard pointers or epoch reclamation.
+// the old one, so lock-free readers never see a buffer being freed. Superseded
+// cells stay until the Arena is released, which is what lets readers proceed
+// without hazard pointers or epoch reclamation.
 struct ValueSlot {
     std::optional<std::string> v;
     explicit ValueSlot(const std::optional<std::string>& value) : v(value) {}
@@ -32,17 +25,9 @@ struct Node {
     std::atomic<const ValueSlot*> value;
     int height;
 
-    // Points at `height` link slots carved from the same arena allocation that
-    // holds the Node.
-    //
-    // This was declared `std::atomic<Node*> next[1]` and over-allocated. Two
-    // things were wrong with that. Indexing next[i] for i >= 1 runs off the end
-    // of a one-element array, and — the part that bites in practice — placement
-    // new of a Node only ever constructs next[0]; the slots beyond it stayed
-    // raw arena bytes, so every .store() and .load() above level 0 ran against
-    // an object that was never constructed. Holding a pointer to an array whose
-    // elements are each explicitly constructed removes both problems, and every
-    // `next[i]` use site reads exactly as before.
+    // Points at `height` link slots carved from the same arena allocation as the
+    // Node, each explicitly constructed (a one-element array would leave slots
+    // above level 0 as unconstructed raw bytes).
     std::atomic<Node*>* next;
 
     static Node* create(Arena& arena, const std::string& k, const std::optional<std::string>& v, int h) {
@@ -69,12 +54,9 @@ struct Node {
         // insert() publishes it.
         n->value.store(makeSlot(arena, v), std::memory_order_relaxed);
 
-        // Registered once the node is fully constructed, and registered for
-        // every node rather than only the ones that get linked. A node whose
-        // level-0 CAS loses the race is abandoned where it lies — the retry
-        // allocates a fresh one — so tying cleanup to reachability would leave
-        // exactly those behind. The arena owns the storage, so it owns the
-        // teardown.
+        // Registered once the node is fully constructed, and for every node, not only
+        // linked ones: a node that loses the level-0 CAS race is abandoned and would
+        // otherwise never be cleaned up.
         arena.registerDestructor(n, [](void* p) { static_cast<Node*>(p)->~Node(); });
 
         return n;
@@ -95,11 +77,7 @@ public:
 
     explicit SkipList(Arena& arena) : arena_(arena), head_(Node::create(arena_, "", std::nullopt, MAX_HEIGHT)) {}
 
-    // Outcome of an insert, so the caller can account for it correctly.
-    //
-    // Memtable tracks a byte total and an entry count, and previously had no
-    // way to distinguish a new key from an overwrite — insert() returned void,
-    // so every call was charged as if it added an entry.
+    // Outcome of an insert, so the caller can tell a new key from an overwrite.
     struct InsertResult {
         bool   inserted;             // true when a new key was linked in
         size_t replacedValueBytes;   // bytes held by the value this call displaced
@@ -111,18 +89,13 @@ public:
         
         while (true) {
             if (find(key, preds, succs)) {
-                // Key already exists — update the value in-place.
-                // This is safe for MemTable usage: the engine is single-writer per key
-                // in practice, and the memtable is swapped atomically on flush.
-                // A direct store avoids inserting duplicate nodes, which would cause
-                // find() to return stale data (the first/oldest match).
+                // Key already exists - update the value in place rather than inserting a
+                // duplicate node, which would make find() return the oldest match.
                 const ValueSlot* previous = succs[0]->value.load(std::memory_order_acquire);
                 const size_t replaced = (previous && previous->v) ? previous->v->size() : 0;
 
-                // Swap an immutable cell instead of assigning over a live
-                // std::optional<std::string>, so a concurrent reader can never
-                // observe the field mid-reallocation. Still one store rather
-                // than a second node, so find() keeps returning a single match.
+                // Swap an immutable cell instead of assigning over a live optional<string>, so
+                // a concurrent reader never sees the field mid-reallocation.
                 succs[0]->value.store(Node::makeSlot(arena_, value), std::memory_order_release);
                 return { false, replaced };
             }
@@ -198,11 +171,8 @@ public:
             return;
         }
 
-        // An overwrite adds no key and no entry. Only the value changed, so the
-        // byte total moves by the difference between the new value and the one
-        // it displaced. Charging the full key+value again — as this did before —
-        // inflated the total without bound under repeated updates to one key,
-        // driving isFull() true and forcing flushes the data did not warrant.
+        // An overwrite adds no key and no entry; the byte total moves only by the
+        // difference between the new and old value.
         adjustValueBytes(result.replacedValueBytes, value.size());
     }
 

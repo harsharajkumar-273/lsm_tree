@@ -12,12 +12,8 @@
 #include <cerrno>
 
 WAL::WAL(const std::string& path, Durability durability) : path_(path), durability_(durability) {
-    // O_APPEND is deliberately gone.
-    //
-    // With an explicit offset on every write, O_APPEND would override it — the
-    // kernel ignores the supplied position for O_APPEND descriptors and resolves
-    // to end-of-file regardless, which is exactly the completion-order
-    // dependency this change removes.
+    // No O_APPEND: with an explicit offset on every write it would override that
+    // offset and bring back the completion-order dependency.
     fd_ = open(path.c_str(), O_WRONLY | O_CREAT | O_DIRECT, 0644);
     if (fd_ < 0) throw std::runtime_error("WAL: cannot open file with O_DIRECT: " + path);
 
@@ -147,12 +143,9 @@ void WAL::clear() {
     sync_cv_.notify_all();
     drain();                     // drain all pending in-flight CQEs synchronously
 
-    // Every handle is marked released as it is released, and the removal uses
-    // the non-throwing overload. The previous ordering exited the ring and
-    // closed the descriptor and *then* called the throwing form of remove(),
-    // so a failed removal escaped with the ring already exited and fd_ still
-    // holding a closed descriptor — after which the destructor exited the ring
-    // a second time and closed the descriptor again.
+    // Handles are marked released as they are released, and removal uses the
+    // non-throwing overload, so a failed removal cannot leave the destructor
+    // exiting the ring or closing the descriptor a second time.
     if (ring_ready_) {
         io_uring_queue_exit(&ring_);
         ring_ready_ = false;
@@ -185,33 +178,23 @@ void WAL::clear() {
     ring_ready_ = true;
     pending_cqes_ = 0;
 
-    // The log that failed no longer exists. clear() is only called once the
-    // entries it held are durable in an SSTable, so the "log has a hole"
-    // condition recorded in failure_ describes a file that is now gone.
-    // Keeping it would leave the engine refusing every write forever after a
-    // single transient error, even though the next log starts clean.
+    // The log that failed no longer exists: clear() only runs once its entries are
+    // durable in an SSTable. Keeping failure_ would make the engine refuse every
+    // write forever after one transient error.
     failure_.clear();
 }
 
 WAL::Ticket WAL::writeEntry(Entry::Type type, const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> lock(mu_);
 
-    // A completion has already reported a failed or short write, so the log on
-    // disk no longer describes what the caller was told was committed. Refuse
-    // further entries rather than appending to a record stream with a hole in
-    // it.
+    // A completion has already reported a failed or short write, so the log has a
+    // hole. Refuse further entries rather than appending after it.
     if (!failure_.empty()) {
         throw std::runtime_error("WAL: refusing to write, " + failure_);
     }
     // Lengths are stored as uint32_t on disk, so anything that will not fit is
-    // refused rather than silently truncated.
-    //
-    // `uint32_t klen = key.size()` is a narrowing conversion with no cast and no
-    // diagnostic: a 4 GiB + 100 byte value records a length of 100. The bytes are
-    // still written, so recovery reads 100 of them and then parses the remainder
-    // as the next record — the log is corrupt from that point on, and nothing
-    // reports it. Refusing up front turns silent corruption into an error the
-    // caller can act on.
+    // refused rather than silently truncated, which would corrupt the log from
+    // that record onward.
     constexpr size_t kMaxFieldBytes = std::numeric_limits<uint32_t>::max();
     if (key.size() > kMaxFieldBytes || value.size() > kMaxFieldBytes) {
         throw std::length_error(
@@ -244,13 +227,8 @@ WAL::Ticket WAL::writeEntry(Entry::Type type, const std::string& key, const std:
     uint32_t crc = crc32(static_cast<uint8_t>(type), key, value);
     std::memcpy(p, &crc, 4);
 
-    // Prepare io_uring SQE.
-    //
-    // io_uring_get_sqe() yields nullptr when the submission ring has no free
-    // slot. The result was previously passed straight to io_uring_prep_write(),
-    // which dereferences it. Reaching that state needs submissions to stop
-    // draining the ring — see the unchecked io_uring_submit() below, whose
-    // failures leave SQEs queued — but the pointer has to be checked either way.
+    // Prepare io_uring SQE. io_uring_get_sqe() returns nullptr when the submission
+    // ring is full, so the result must be checked.
     struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
     if (!sqe) {
         // Flush what is queued to release slots, harvest completions, retry once.
@@ -272,10 +250,8 @@ WAL::Ticket WAL::writeEntry(Entry::Type type, const std::string& key, const std:
     }
 
     // Carry the requested length alongside the buffer so the completion can be
-    // compared against it.
-    // The offset is taken and advanced while mu_ is held, so two concurrent
-    // writers cannot be handed the same position, and the record's location no
-    // longer depends on which completion the kernel reaps first.
+    // compared against it. The offset is taken and advanced while mu_ is held, so
+    // two writers are never handed the same position.
     const uint64_t offset = write_offset_;
     write_offset_ += aligned_size;
 
@@ -284,29 +260,15 @@ WAL::Ticket WAL::writeEntry(Entry::Type type, const std::string& key, const std:
     io_uring_prep_write(sqe, fd_, buf, aligned_size, offset);
     io_uring_sqe_set_data(sqe, pending);
     
-    // io_uring_submit() returns a negative errno on failure. The result was
-    // discarded, so a failed submission was indistinguishable from a successful
-    // one. Two things follow from that: no completion is ever produced for the
-    // write, so the buffer tagged on the SQE is never freed by reap(); and the
-    // SQE stays queued, consuming one of the ring's eight slots. Repeated
-    // failures therefore leak a buffer each time and eventually exhaust the
-    // ring, which is what makes io_uring_get_sqe() start returning nullptr.
+    // io_uring_submit() returns a negative errno on failure. It must be checked:
+    // a failed submission produces no completion, so the buffer would leak and the
+    // SQE would keep occupying one of the ring's slots.
     int submitted = io_uring_submit(&ring_);
     if (submitted < 0) {
-        // Detach the buffer from the completion tag, but deliberately do not
-        // free it.
-        //
-        // A failed submit does not necessarily consume the SQE. It stays in the
-        // ring with sqe->addr still pointing at this buffer, and a later
-        // io_uring_submit() may carry it to the kernel — which would then DMA
-        // out of freed memory and write whatever now occupies it into the log.
-        // Clearing user_data only stops reap() from freeing the pointer twice;
-        // it does nothing about the address the kernel would read from.
-        //
-        // The buffer is therefore retained for the lifetime of the ring. That
-        // is a leak, and an intentional one: reclaiming it safely requires
-        // tearing the ring down so the entry can never be submitted, which is
-        // beyond what this change should do to the write path.
+        // Detach the buffer from the completion tag, but deliberately do not free it.
+        // A failed submit may leave the SQE queued with sqe->addr still pointing here,
+        // and a later submit could make the kernel read freed memory. The buffer is
+        // therefore retained for the lifetime of the ring - an intentional leak.
         io_uring_sqe_set_data(sqe, nullptr);
         // `pending` is retained for the same reason as the buffer it describes.
         throw std::runtime_error(std::string("WAL: io_uring_submit failed: ")
@@ -361,24 +323,17 @@ void WAL::reap() {
     while (io_uring_peek_cqe(&ring_, &cqe) == 0) {
         auto* pending = static_cast<PendingWrite*>(io_uring_cqe_get_data(cqe));
 
-        // cqe->res carries the write's outcome and was previously discarded, so
-        // -ENOSPC, -EIO and partial writes all looked identical to success. A
-        // negative value means nothing reached the log; a value below the
-        // requested length means the record on disk is truncated. Either way the
-        // caller has been told the entry is recoverable when it is not.
+        // cqe->res carries the write's outcome. A negative value means nothing reached
+        // the log; a value below the requested length means the record is truncated.
         if (pending) {
             int32_t res = cqe->res;
             if (fault::shouldFail("wal.cqe_error")) res = -EIO;
             if (fault::shouldFail("wal.short_write")) res = static_cast<int32_t>(pending->bytes / 2);
             if (fault::shouldFail("wal.cqe_cancel")) res = -ECANCELED;
 
-            // -ECANCELED means the kernel abandoned the request - typically because
-            // the thread that submitted it exited while it was in flight - not that
-            // the write failed. Nothing is known to have reached the log, so the
-            // record is NOT complete: it stays pending (pending_cqes_ is not
-            // decremented below, the buffer is not freed) and is submitted again at
-            // the same offset. Rewriting is idempotent, so a cancelled request that
-            // had in fact landed is harmless.
+            // -ECANCELED means the kernel abandoned the request (typically the submitting
+            // thread exited), not that the write failed. The record stays pending and is
+            // resubmitted at the same offset; rewriting is idempotent.
             if (res == -ECANCELED) {
                 if (pending->attempts < kMaxWriteAttempts) {
                     const int r = resubmit(pending);

@@ -80,12 +80,8 @@ public:
     static BloomFilter deserialize(size_t num_blocks, size_t num_hashes, const std::vector<uint8_t>& data) {
         BloomFilter bf(1); // dummy
 
-        // num_blocks and num_hashes arrive from the SSTable footer, i.e. from
-        // disk, so they are untrusted. The constructor clamps num_blocks_ to at
-        // least 1 precisely because insert() and mayContain() reduce modulo it;
-        // assigning the members directly here bypasses that clamp, and a
-        // truncated or corrupted file carrying num_blocks == 0 turns the next
-        // `h1 % num_blocks_` into a division by zero (SIGFPE).
+        // num_blocks and num_hashes come from disk and are untrusted. Assign them
+        // through the clamp, since a corrupted num_blocks of 0 would divide by zero.
         if (num_blocks == 0) num_blocks = 1;
         if (num_hashes == 0) num_hashes = 1;
 
@@ -103,23 +99,10 @@ private:
     size_t num_blocks_;
     size_t num_hashes_;
 
-    // Single pass to generate two 64-bit hashes (Double Hashing)
+    // Single pass to generate two independent 64-bit hashes (double hashing).
     //
-    // Both hashes are accumulated over the key in the same loop, so this is
-    // still one pass, but they are now independent of one another.
-    //
-    // h2 used to be a bit-mix of h1. That made it a pure function of h1, so the
-    // pair carried 64 bits of entropy rather than 128 and any two keys sharing
-    // h1 shared all eight probe positions — the two hashes double hashing
-    // assumes are independent were the same hash twice over.
-    //
-    // The probe step is also forced odd. Positions are taken as
-    // (h1 + i * h2) % 512, and 512 is 2^9, so a step sharing a factor with it
-    // walks a subgroup instead of the whole block. A step that is a multiple of
-    // 128 makes the eight probes collapse onto fewer than eight distinct bits,
-    // and a step of 0 puts all eight on one bit — that arose for roughly 1 key
-    // in 100 as measured. An odd step is coprime with 512, so the eight
-    // positions are always distinct and can reach every bit in the block.
+    // The probe step is forced odd so it is coprime with 512 and the eight probes
+    // always land on distinct bits of the block.
     void hash(const std::string& key, uint64_t& h1, uint64_t& h2) const {
         h1 = 14695981039346656037ULL; // FNV-1a offset basis
         h2 = 1099511628211ULL;        // distinct basis for the second hash

@@ -97,10 +97,8 @@ void LeveledCompactor::run(std::vector<std::unique_ptr<SSTable>>& sstables, int&
         }
     }
 
-    // Orphans from an interrupted publish are not in `sstables`, so numbering
-    // from the in-memory list alone could collide with them (and leave the ones
-    // not overwritten shadowing newer data on the next start). Number past
-    // everything on disk.
+    // Number past everything on disk, not just the in-memory list: orphans from an
+    // interrupted publish could otherwise collide with new names.
     {
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(data_dir_, ec)) {
@@ -182,18 +180,11 @@ void LeveledCompactor::run(std::vector<std::unique_ptr<SSTable>>& sstables, int&
     }
 
     // Phase 2 - publish. Each rename is atomic, so a table is either absent or
-    // present and complete; it is never observed half-written.
+    // present and complete.
     //
-    // An exception part-way through (injected or a real rename failure) must
-    // not leave the already-renamed outputs behind. The in-memory table list
-    // still describes the pre-compaction state, so those files would sit on disk
-    // as extra L1 tables that the next start loads *after* the old L1 and the
-    // eventual compaction output - letting stale values shadow newer ones. Undo
-    // the renames that happened and drop the rest of the staged temporaries.
-    // (A hard crash cannot run this, but is safe for a different reason: the
-    // outputs hold exactly the merged winners of the inputs, and the inputs are
-    // removed oldest-first - L1 before L0 - so a tombstone is never deleted while
-    // an older value it shadows survives. See DURABILITY.md.)
+    // If anything throws part-way, undo the renames already done and drop the staged
+    // temporaries; otherwise stray L1 files would shadow newer data on restart.
+    // A hard crash is safe for a different reason - see DURABILITY.md.
     size_t published = 0;
     std::vector<std::unique_ptr<SSTable>> fresh;
     try {
@@ -224,19 +215,9 @@ void LeveledCompactor::run(std::vector<std::unique_ptr<SSTable>>& sstables, int&
     // Phase 3 - only now are the inputs expendable; their contents are durable
     // under the new names.
     //
-    // Unlike the two best-effort removals above, a failure here is a
-    // correctness hazard rather than untidiness. An input that survives is
-    // still named sst-N-*.sst, so loadSSTables() picks it up on the next start
-    // alongside the L1 tables that replaced it — resurrecting keys the merge
-    // superseded, and undoing deletes whose tombstones were dropped during
-    // compaction.
-    //
-    // It is reported rather than thrown. By this point the replacements are
-    // written, fsynced and renamed into place, so the compaction has in fact
-    // succeeded; raising here would tell the caller otherwise and leave the
-    // engine's in-memory table list inconsistent with the files on disk. The
-    // damage is deferred to the next restart, and an operator who sees this can
-    // remove the file before that happens.
+    // A failure here is reported, not thrown: the compaction has succeeded, but a
+    // surviving input would be reloaded on restart and resurrect superseded keys,
+    // so an operator should remove the file.
     for (const auto& sst : sstables) {
         fault::crashPoint("compact.mid_remove");
         std::error_code ec;

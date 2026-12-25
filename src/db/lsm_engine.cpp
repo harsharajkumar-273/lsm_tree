@@ -33,15 +33,8 @@ LSMEngine::LSMEngine(const std::string& data_dir, size_t memtable_max_bytes, WAL
 LSMEngine::~LSMEngine() {
     // Persist whatever remains in the memtable before going away.
     //
-    // Destruction used to release the lock and nothing else, so every entry
-    // written since the last flush was dropped on an ordinary, deliberate
-    // shutdown. The log was no help either: flushMemtable() clears the WAL on
-    // each flush, so the caller had to know to call flush() first — which
-    // nothing documents and nothing enforces.
-    //
-    // Failures are reported and swallowed. A destructor that throws during
-    // stack unwinding terminates the process, which is a worse outcome than the
-    // data loss it would be reporting.
+    // Failures are reported and swallowed: a destructor that throws during stack
+    // unwinding terminates the process.
     try {
         flush();
     } catch (const std::exception& e) {
@@ -73,11 +66,8 @@ std::string LSMEngine::ensureDir(const std::string& dir) {
     return dir;
 }
 
-// In Durable mode the wait for fdatasync happens *after* mu_ is released.
-// Holding the engine lock across a device flush would serialise every writer
-// behind it and make group commit impossible: only one record could ever be
-// waiting. Visibility to readers therefore precedes durability, as in most
-// engines; the caller is not told the write succeeded until it is durable.
+// In Durable mode the wait for fdatasync happens *after* mu_ is released, so
+// concurrent writers can share one fdatasync (group commit).
 void LSMEngine::put(const std::string& key, const std::string& value) {
     WAL::Ticket ticket;
     {
@@ -130,11 +120,8 @@ std::optional<std::string> LSMEngine::get(const std::string& key) const {
 namespace {
 
 // One sorted input to a range scan: the memtable or a single SSTable.
-//
-// `rank` orders sources by precedence, lower meaning newer. It is the position
-// get() would reach the source in — memtable first, then sstables_ from the
-// back — so the merge resolves duplicate keys exactly the way a point read
-// does, including whatever order loadSSTables() chose on reopen.
+// `rank` orders sources by precedence (lower is newer), matching the order get()
+// consults them, so a scan resolves duplicate keys like a point read.
 class ScanSource {
 public:
     explicit ScanSource(size_t rank) : rank_(rank) {}
@@ -268,18 +255,8 @@ void LSMEngine::flushMemtable() {
     sstables_.push_back(std::make_unique<SSTable>(path));
     fault::hit("flush.after_sst");   // table durable, WAL still holds the same entries
 
-    // Build the replacement memtable before discarding the log.
-    //
-    // The order used to be clear-then-construct. make_unique can throw
-    // bad_alloc, and if it did the log was already gone while the old memtable
-    // still held every entry written since the last flush — live in RAM, backed
-    // by nothing. A crash at that point lost all of it, even though the data had
-    // been durably logged moments earlier.
-    //
-    // Allocating first means the only step after wal_.clear() is a move
-    // assignment of a unique_ptr, which cannot throw. The SSTable above is
-    // already written and registered, so the entries are durable before the log
-    // that describes them is dropped.
+    // Build the replacement memtable before discarding the log, so a failed
+    // allocation cannot leave entries in RAM with no log behind them.
     auto replacement = std::make_unique<Memtable>(memtable_max_bytes_);
     wal_.clear();
     memtable_ = std::move(replacement);
@@ -303,23 +280,10 @@ void LSMEngine::loadSSTables() {
     std::vector<SSTFile> sst_files;
     for (auto& entry : std::filesystem::directory_iterator(data_dir_)) {
         if (entry.path().extension() == ".sst") {
-            // Parse sst-<level>-<counter> by locating the separator rather than
-            // by fixed offsets.
-            //
-            // substr(4, 1) assumes a one-digit level and substr(6, 6) a
-            // six-digit counter, but makeSSTPath writes the level unpadded and
-            // pads the counter to a *minimum* of six. std::stoi does not reject
-            // the resulting slices — it accepts a leading '-' and stops at the
-            // first non-digit — so the failure is silent misparsing rather than
-            // an exception:
-            //
-            //   sst-10-000000.sst   -> level 1  (not 10), counter 0
-            //   sst-1-1000000.sst   -> level 1, counter 100000 (not 1000000)
-            //   sst-100-000000.sst  -> level 1  (not 100), counter 0
-            //
-            // These values are the sort key below, and the sort decides which
-            // table shadows which. A misparsed level or counter therefore lets a
-            // stale table take precedence over a newer one.
+            // Parse sst-<level>-<counter> by locating the separator, not by fixed offsets:
+            // the level is unpadded and the counter is padded to a *minimum* of six digits,
+            // so fixed offsets silently misparse e.g. sst-10-000000.sst as level 1.
+            // These values decide which table shadows which, so they must be exact.
             const std::string stem = entry.path().stem().string();
             if (stem.rfind("sst-", 0) != 0) continue;
 

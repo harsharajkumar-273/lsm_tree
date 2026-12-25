@@ -68,17 +68,9 @@ SSTable::SSTable(const std::string& path) : path_(path) {
     in.seekg(index_offset);
     uint32_t index_count = readUint32(in);
 
-    // Bound the count by what the index region can physically hold.
-    //
-    // index_.resize(index_count) previously took a 32-bit value straight from
-    // disk, so a corrupted count reserved up to 4 billion entries before a
-    // single one was read — the std::bad_alloc this issue describes.
-    //
-    // Every entry costs at least a 4-byte key length, zero key bytes, and an
-    // 8-byte block offset, so twelve bytes is the floor. The region runs from
-    // just past the count to the start of the bloom section. Dividing rather
-    // than multiplying keeps the comparison free of any product that could
-    // overflow.
+    // Bound the count by what the index region can physically hold: each entry
+    // costs at least 12 bytes. Dividing avoids an overflowing product, and a
+    // corrupted count can no longer reserve billions of entries.
     constexpr uint64_t kMinIndexEntryBytes = 4 + 8;
     const uint64_t index_region = bloom_offset - index_offset;
     const uint64_t available = index_region >= 4 ? index_region - 4 : 0;
@@ -148,16 +140,8 @@ std::optional<std::optional<std::string>> SSTable::get(const std::string& key) c
 
     if (index_.empty()) return std::nullopt;
 
-    // size_t throughout, so a large index cannot be truncated by the cast.
-    //
-    // `static_cast<int>(index_.size()) - 1` silently produces a negative hi once
-    // the index exceeds INT_MAX — at 3e9 entries it evaluates to -1294967297, so
-    // `while (lo < hi)` never runs and every lookup returns block 0 regardless of
-    // the key. That is a silent wrong answer rather than a crash, which is the
-    // worst shape for a read path to fail in.
-    //
-    // The midpoint form is unchanged: `lo + (hi - lo + 1) / 2` cannot overflow
-    // because the difference is computed before the addition.
+    // size_t throughout: an int cast would go negative for an index larger than
+    // INT_MAX and make every lookup return block 0.
     size_t lo = 0, hi = index_.size() - 1;
     while (lo < hi) {
         size_t mid = lo + (hi - lo + 1) / 2;
@@ -297,15 +281,8 @@ std::string SSTable::readString(std::ifstream& in, uint64_t max_len) {
     uint32_t len = 0;
     in.read(reinterpret_cast<char*>(&len), 4);
 
-    // The length prefix is bounded before it sizes an allocation.
-    //
-    // `std::string s(len, '\0')` reserved up to 4 GB from a value taken straight
-    // off disk, before a single content byte was read — a corrupted or crafted
-    // prefix produced std::bad_alloc rather than a diagnosable error.
-    //
-    // A stored string cannot exceed the size of the file holding it, so the file
-    // size is the bound. Generous rather than tight, but free to check, and it
-    // converts an out-of-memory abort into a message naming both numbers.
+    // Bound the length prefix by the file size before it sizes an allocation, so a
+    // corrupted prefix gives a clear error instead of std::bad_alloc.
     if (static_cast<uint64_t>(len) > max_len) {
         throw std::runtime_error("SSTable: string length " + std::to_string(len) +
                                  " exceeds file size " + std::to_string(max_len) +
@@ -325,14 +302,8 @@ std::unique_ptr<BloomFilter> SSTable::deserializeBloom(std::ifstream& in) {
     in.read(reinterpret_cast<char*>(&num_hashes), 8);
     in.read(reinterpret_cast<char*>(&num_blocks), 8);
 
-    // num_blocks comes from the file, and `num_blocks * 64` sized an allocation
-    // directly from it. A corrupted or truncated footer could therefore ask for
-    // an arbitrary amount of memory before a single byte was validated, and the
-    // multiplication itself overflows once num_blocks exceeds 2^58.
-    //
-    // Bound it by what the file can actually contain: the bloom section runs
-    // from here to the start of the 16-byte footer. The comparison is done by
-    // division so no product is formed before the check.
+    // num_blocks comes from the file, so bound it by what the bloom section can
+    // hold (up to the 16-byte footer). Done by division so no product can overflow.
     const std::streampos here = in.tellg();
     in.seekg(0, std::ios::end);
     const uint64_t file_size = static_cast<uint64_t>(in.tellg());

@@ -18,14 +18,8 @@ public:
                        WAL::Durability durability = WAL::Durability::Async);
     ~LSMEngine();
 
-    // Returns by value, not by reference.
-    //
-    // This returned `const std::string&` bound to its own parameter, so
-    // `ensureDir(makePath())` produced a reference to a temporary that died at
-    // the end of the full expression. The single call site in the constructor
-    // passes a named parameter and is safe, but the function is public and
-    // static — nothing stopped a caller elsewhere from passing a temporary, and
-    // neither -Wall nor -Wextra warns about it.
+    // Returns by value: a reference to the parameter would dangle if a caller
+    // passed a temporary.
     static std::string ensureDir(const std::string& dir);
 
     void put(const std::string& key, const std::string& value);
@@ -35,11 +29,9 @@ public:
     // Live key/value pairs with start <= key < end, in key order, at most
     // `limit` of them. No `end` means no upper bound.
     //
-    // Merges the memtable and every SSTable whose key range overlaps the
-    // query. Where several sources hold a key, the one get() would consult
-    // first wins, so a scan and a point read never disagree; tombstones hide
-    // older values and are not returned. The result is a consistent view: the
-    // shared lock is held for the whole merge, so no write lands mid-scan.
+    // Merges the memtable and every overlapping SSTable using get()'s precedence, so
+    // a scan and a point read never disagree. The shared lock is held for the whole
+    // merge, giving a consistent view.
     using KV = std::pair<std::string, std::string>;
     std::vector<KV> scan(const std::string& start,
                          const std::optional<std::string>& end = std::nullopt,
@@ -65,27 +57,17 @@ public:
 private:
     // Guards every member below it.
     //
-    // put(), del() and flush() replace `memtable_`, push onto `sstables_` and
-    // hand that vector to the compactor, which clears and refills it. get()
-    // walks the same vector and dereferences the memtable. None of that was
-    // synchronised, so a reader indexing `sstables_` while a writer reallocated
-    // it read through a dangling pointer, and two writers flushing together
-    // corrupted the vector outright.
-    //
     // Shared rather than exclusive because reads are the common case and are
-    // genuinely parallel-safe: Memtable::get() is const, and SSTable::get()
-    // opens its own ifstream per call rather than sharing one.
+    // parallel-safe: Memtable::get() is const and SSTable::get() opens its own
+    // ifstream per call.
     mutable std::shared_mutex mu_;
 
     std::string data_dir_;
     size_t memtable_max_bytes_;
 
-    // Declared — and so acquired — before wal_.
-    //
-    // Members initialise in declaration order, and wal_ opens the log, creating
-    // it if absent. With the lock taken afterwards in the constructor body, two
-    // processes could both reach and modify wal.log before either attempted the
-    // flock, so the one about to be refused had already touched the log.
+    // Declared - and so acquired - before wal_, because members initialise in
+    // declaration order and wal_ creates the log. This way a process that loses the
+    // lock never touches wal.log.
     int lock_fd_ = -1;
 
     WAL         wal_;

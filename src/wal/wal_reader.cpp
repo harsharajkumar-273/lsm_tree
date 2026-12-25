@@ -8,16 +8,9 @@
 #include <cerrno>
 
 std::vector<WAL::Entry> WAL::recover() const {
-    // Held for the whole read.
-    //
-    // recover() is const and previously took no lock, so it could open and read
-    // path_ while clear() was unlinking and recreating that same file, or while
-    // writeEntry() was appending to it. Either overlap hands recovery a file
-    // that is being replaced underneath it — a partial read, or a read of a log
-    // that no longer represents the engine's state.
-    //
-    // mu_ is mutable, so a const method can take it, and it is the same mutex
-    // writeEntry() and clear() already hold.
+    // Held for the whole read, so recovery cannot race with clear() or
+    // writeEntry() replacing or appending to the same file. mu_ is mutable so this
+    // const method can take it.
     std::lock_guard<std::mutex> lock(mu_);
 
     // Recovery reads the entire WAL file into memory and parses entries.
@@ -26,20 +19,9 @@ std::vector<WAL::Entry> WAL::recover() const {
     int rfd = open(path_.c_str(), O_RDONLY);
     if (rfd < 0) return {};
 
-    // Refuse a log too large to hold, rather than being killed trying.
-    //
-    // Recovery reads the whole file into one contiguous buffer, so a multi-GB
-    // log means a multi-GB allocation. The failure mode without this check is
-    // the OOM killer terminating the process mid-startup — no diagnostic, no
-    // indication which file was responsible, and a restart loop that repeats it.
-    //
-    // A log should never approach this size in normal operation: flushMemtable()
-    // calls wal_.clear() after every flush, so the log is bounded by the
-    // memtable threshold. A file this large means flushes have been failing, and
-    // that is the condition worth surfacing — the size is the symptom.
-    //
-    // The bound is checked with fstat before any allocation, so an oversized log
-    // costs nothing to reject.
+    // Refuse a log too large to hold, rather than being killed trying. A healthy
+    // log is bounded by the memtable threshold, so an oversized one means flushes
+    // have been failing. Checked with fstat before any allocation.
     struct stat st;
     if (fstat(rfd, &st) == 0 && static_cast<uint64_t>(st.st_size) > MAX_RECOVERY_BYTES) {
         const off_t size = st.st_size;
@@ -58,12 +40,8 @@ std::vector<WAL::Entry> WAL::recover() const {
     while (true) {
         bytes = read(rfd, tmp, sizeof(tmp));
 
-        // A signal delivered mid-read returns -1/EINTR without having failed.
-        // The old loop exited on any non-positive result, so an interrupted
-        // read silently truncated the log — recovery then treated whatever had
-        // been read so far as the whole file and discarded every entry after
-        // the interruption. Retrying is the correct response; the read has not
-        // actually gone wrong.
+        // A signal mid-read returns -1/EINTR without having failed; retry rather than
+        // treating it as end of file and discarding the rest of the log.
         if (bytes < 0) {
             if (errno == EINTR) continue;
 
@@ -108,19 +86,10 @@ std::vector<WAL::Entry> WAL::recover() const {
             continue;
         }
 
-        // A truncated or corrupted length header is skipped, not fatal.
-        //
-        // Both checks below used to `break`, abandoning the remainder of the
-        // log and discarding every valid entry after the damaged one — the
-        // opposite of what recovery is for. It was also inconsistent with how
-        // this same loop already handles its two other corruption cases: the
-        // padding branch above and the CRC mismatch below both advance to the
-        // next 512-byte boundary and continue.
-        //
-        // Entries are written as 512-byte aligned blocks, so that boundary is
-        // where the next record begins. Advancing there resynchronises with the
-        // record stream rather than giving up on it, and always moves forward,
-        // so the loop still terminates.
+        // A truncated or corrupted length header is skipped, not fatal. Entries are
+        // 512-byte aligned, so advancing to the next boundary resynchronises with the
+        // record stream (as the padding and CRC-mismatch cases do) and always moves
+        // forward.
         if (offset + 8 > total) {
             offset = ((entry_start / 512) + 1) * 512;
             continue;
@@ -157,14 +126,8 @@ std::vector<WAL::Entry> WAL::recover() const {
         }
 
         Entry e;
-        // Only the two defined type bytes are accepted.
-        //
-        // This was `(type == 0x01) ? PUT : DEL`, so every byte that wasn't 0x01
-        // — 0x00, 0x03, 0xFF, anything — became a deletion. A record that
-        // passes CRC but carries an unrecognised type is a record written by a
-        // format this build doesn't know, and turning it into a tombstone
-        // deletes a key the log never asked to delete. Skipping to the next
-        // block is the same treatment the CRC-mismatch path gives.
+        // Only the two defined type bytes are accepted. An unrecognised type that passes
+        // CRC is skipped like a CRC mismatch, rather than becoming a deletion.
         if (type != 0x01 && type != 0x02) {
             std::cerr << "WAL: entry at offset " << entry_start
                       << " has unrecognised type byte 0x" << std::hex
